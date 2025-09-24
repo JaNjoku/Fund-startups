@@ -32,6 +32,39 @@
     }
 )
 
+;; Investment tracking
+(define-map campaign-investments
+    {
+        campaign-id: uint,
+        investor: principal,
+    }
+    {
+        amount: uint,
+        timestamp: uint,
+        equity-tokens: uint,
+    }
+)
+
+;; Investor portfolio
+(define-map investor-portfolios
+    principal
+    {
+        total-invested: uint,
+        active-campaigns: uint,
+        total-returns: uint,
+    }
+)
+
+;; Campaign statistics
+(define-map campaign-stats
+    uint
+    {
+        total-investors: uint,
+        average-investment: uint,
+        last-update: uint,
+    }
+)
+
 ;; Read-only functions
 (define-read-only (get-campaign-details (campaign-id uint))
     (map-get? campaigns campaign-id)
@@ -49,9 +82,35 @@
     (var-get paused)
 )
 
+(define-read-only (get-investment-details
+        (campaign-id uint)
+        (investor principal)
+    )
+    (map-get? campaign-investments {
+        campaign-id: campaign-id,
+        investor: investor,
+    })
+)
+
+(define-read-only (get-investor-portfolio (investor principal))
+    (map-get? investor-portfolios investor)
+)
+
+(define-read-only (get-campaign-stats (campaign-id uint))
+    (map-get? campaign-stats campaign-id)
+)
+
 ;; Private functions
 (define-private (calculate-platform-fee (amount uint))
     (/ (* amount (var-get platform-fee-percentage)) u10000)
+)
+
+(define-private (calculate-equity-tokens
+        (investment uint)
+        (funding-goal uint)
+    )
+    ;; Simple equity calculation: (investment / funding-goal) * 10000 tokens
+    (/ (* investment u10000) funding-goal)
 )
 
 ;; Campaign creation and management
@@ -81,6 +140,11 @@
                 completed: false,
                 milestone-count: milestone-count,
             })
+            (map-set campaign-stats campaign-id {
+                total-investors: u0,
+                average-investment: u0,
+                last-update: stacks-block-height,
+            })
             (var-set total-campaigns campaign-id)
             (ok campaign-id)
         )
@@ -104,6 +168,108 @@
                     active: false,
                     completed: true,
                 })
+            )
+            (ok true)
+        )
+    )
+)
+
+(define-public (invest-in-campaign
+        (campaign-id uint)
+        (amount uint)
+    )
+    (let (
+            (campaign (unwrap! (map-get? campaigns campaign-id) err-campaign-not-found))
+            (existing-investment (default-to {
+                amount: u0,
+                timestamp: u0,
+                equity-tokens: u0,
+            }
+                (map-get? campaign-investments {
+                    campaign-id: campaign-id,
+                    investor: tx-sender,
+                })
+            ))
+            (platform-fee (calculate-platform-fee amount))
+            (investment-amount (- amount platform-fee))
+            (equity-tokens (calculate-equity-tokens investment-amount
+                (get funding-goal campaign)
+            ))
+        )
+        (begin
+            (asserts! (not (var-get paused)) err-invalid-parameter)
+            (asserts! (get active campaign) err-campaign-ended)
+            (asserts! (<= stacks-block-height (get deadline campaign))
+                err-campaign-ended
+            )
+            (asserts! (> amount u0) err-invalid-parameter)
+            (asserts! (>= (stx-get-balance tx-sender) amount)
+                err-insufficient-funds
+            )
+            ;; Transfer investment to founder
+            (unwrap!
+                (stx-transfer? investment-amount tx-sender (get founder campaign))
+                err-insufficient-funds
+            )
+            ;; Transfer platform fee
+            (unwrap! (stx-transfer? platform-fee tx-sender contract-owner)
+                err-insufficient-funds
+            )
+            ;; Update campaign data
+            (map-set campaigns campaign-id
+                (merge campaign { total-raised: (+ (get total-raised campaign) investment-amount) })
+            )
+            ;; Update investment record
+            (map-set campaign-investments {
+                campaign-id: campaign-id,
+                investor: tx-sender,
+            } {
+                amount: (+ (get amount existing-investment) investment-amount),
+                timestamp: stacks-block-height,
+                equity-tokens: (+ (get equity-tokens existing-investment) equity-tokens),
+            })
+            ;; Update investor portfolio
+            (let ((portfolio (default-to {
+                    total-invested: u0,
+                    active-campaigns: u0,
+                    total-returns: u0,
+                }
+                    (map-get? investor-portfolios tx-sender)
+                )))
+                (map-set investor-portfolios tx-sender
+                    (merge portfolio {
+                        total-invested: (+ (get total-invested portfolio) investment-amount),
+                        active-campaigns: (if (is-eq (get amount existing-investment) u0)
+                            (+ (get active-campaigns portfolio) u1)
+                            (get active-campaigns portfolio)
+                        ),
+                    })
+                )
+            )
+            ;; Update campaign statistics
+            (let ((current-stats (default-to {
+                    total-investors: u0,
+                    average-investment: u0,
+                    last-update: u0,
+                }
+                    (map-get? campaign-stats campaign-id)
+                )))
+                (let ((new-investor-count (if (is-eq (get amount existing-investment) u0)
+                        (+ (get total-investors current-stats) u1)
+                        (get total-investors current-stats)
+                    )))
+                    (map-set campaign-stats campaign-id {
+                        total-investors: new-investor-count,
+                        average-investment: (/ (+ (get total-raised campaign) investment-amount)
+                            new-investor-count
+                        ),
+                        last-update: stacks-block-height,
+                    })
+                )
+            )
+            ;; Update platform fees
+            (var-set total-platform-fees
+                (+ (var-get total-platform-fees) platform-fee)
             )
             (ok true)
         )
